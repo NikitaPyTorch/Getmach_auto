@@ -1,0 +1,13 @@
+{
+  "full_name": "Анна Примерова",
+  "stack": ["Python", "FastAPI", "PostgreSQL"],
+  "resume": "Разрабатываю API на Python.",
+  "cover_letter": "Здравствуйте! Меня заинтересовала вакансия «{vacancy}». Могу применить свой опыт работы с {skills}.\n\nС уважением,\n{full_name}",
+  "filters": {
+    "title_contains_any": ["Backend"],
+    "exclude_title": [],
+    "min_stack_matches": 2,
+    "max_pages": 1,
+    "max_results": 5
+  }
+}

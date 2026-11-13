@@ -1,0 +1,13 @@
+{
+  "full_name": "",
+  "stack": ["Python", "FastAPI", "PostgreSQL", "Docker"],
+  "resume": "",
+  "cover_letter": "Здравствуйте! Меня заинтересовала вакансия «{vacancy}». Из моего стека для этой роли подходят {skills}. Буду рад(а) обсудить, чем могу помочь вашей команде.\n\nС уважением,\n{full_name}",
+  "filters": {
+    "title_contains_any": ["Python", "Backend", "Бэкенд"],
+    "exclude_title": ["Team Lead", "Тимлид"],
+    "min_stack_matches": 2,
+    "max_pages": 1,
+    "max_results": 5
+  }
+}
