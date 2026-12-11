@@ -1,0 +1,48 @@
+{
+  "categories": {
+    "python": {
+      "label": "Python",
+      "technology": ["\\b(?:python|django|fastapi|flask)\\b"],
+      "role": ["\\b(?:backend|back[ -]end|full[ -]?stack|developer|engineer)\\b", "разработчик|б[еэ]кенд|фулл?[ -]?ст[еэ]к|инженер"],
+      "exclude_title": ["\\b(?:ml|mlops|llm|qa|aqa|sdet|devops|sre|data|machine learning|ai engineer|java|kotlin|php|ruby|node\\.js|go|golang)\\b", "машинн\\w* обучен|аналитик|тестировщик|инженер данных"]
+    },
+    "go": {
+      "label": "Go",
+      "technology": ["\\b(?:go|golang)\\b(?![ -]*to[ -]*market)"],
+      "description_technology": ["\\bgolang\\b|(?-i:\\bGo\\b)(?![ -]*to[ -]*market)"],
+      "role": ["\\b(?:backend|back[ -]end|full[ -]?stack|developer|engineer)\\b", "разработчик|б[еэ]кенд|инженер"],
+      "exclude_title": ["\\b(?:ml|mlops|llm|qa|aqa|sdet|devops|sre|data|machine learning)\\b", "аналитик|тестировщик"]
+    },
+    "devops": {
+      "label": "DevOps / SRE",
+      "technology": [],
+      "role": ["\\b(?:devops|sre|site reliability|platform engineer|cloud engineer|infrastructure engineer)\\b", "инженер инфраструктуры|инженер по инфраструктуре|администратор.*linux|linux.*администратор"],
+      "exclude_title": ["\\b(?:mlops|qa|aqa|sdet|data scientist|data analyst)\\b", "тестировщик|аналитик"]
+    },
+    "dotnet": {
+      "label": ".NET / C#",
+      "technology": ["\\.net\\b|\\bdotnet\\b|\\bc#|\\bc\\s?sharp\\b|\\b(?:asp\\.net|blazor|entity framework|wpf)\\b"],
+      "role": ["\\b(?:backend|back[ -]end|full[ -]?stack|developer|engineer)\\b", "разработчик|б[еэ]кенд|инженер"],
+      "exclude_title": ["\\b(?:ml|mlops|llm|qa|aqa|sdet|devops|sre|data scientist|data engineer|data analyst|machine learning)\\b", "машинн\\w* обучен|тестировщик|аналитик|инженер данных"]
+    },
+    "aqa_java": {
+      "label": "AQA Java",
+      "technology": ["(?<![a-z])java(?!script|[a-z])|\\b(?:selenide|testng|rest assured)\\b"],
+      "role": ["\\b(?:aqa|sdet|qa automation|automation qa|test automation)\\b", "автотест|автоматизатор|тестировщик.*автомат|инженер.*автоматизац"],
+      "exclude_title": ["manual|ручн\\w* тест"]
+    }
+  },
+  "levels": {
+    "junior": ["\\b(?:junior|jr|intern|trainee)\\b", "младш|стаж[её]р"],
+    "middle": ["\\b(?:middle|mid(?:[ -]level)?)\\b"],
+    "senior": ["\\b(?:senior|sr|lead|principal|staff|head)\\b", "ведущ|старш|руководител|тимлид"]
+  },
+  "include_ungraded": true,
+  "batch_concurrency": 2,
+  "schedule": {
+    "utc_offset_minutes": 180,
+    "timezone_label": "МСК (UTC+3)",
+    "poll_seconds": 15,
+    "catch_up_minutes": 60
+  }
+}

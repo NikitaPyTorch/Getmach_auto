@@ -1,9 +1,11 @@
 import asyncio
 from contextlib import closing
+import os
 from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
 from threading import Event
+from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, patch
 from urllib.parse import parse_qs, urlsplit
@@ -11,11 +13,13 @@ from urllib.parse import parse_qs, urlsplit
 from aiogram import Bot, Dispatcher
 from aiogram.types import Update
 
-from bot import AUTH, FILTERS, RUN, RUN_ACTION, STOP, make_router
+from bot import (ADD_CANDIDATE, AUTH, CANDIDATES, FILTERS, RUN, RUN_ACTION,
+                 RUN_ALL, RUN_ALL_ACTION, STOP, STOP_ALL, DELETE, RELOGIN, make_router)
 import bot_store
-from bot_auth import Logins
-from bot_service import account_key, run_applications
-from main import LOCAL, demo_offers, get_offers
+from bot_auth import Logins, is_otp_response, otp_result
+from bot_service import account_key, profile_stack, run_applications
+from main import LOCAL, GetmatchError, demo_offers, get_offers
+from session_store import load_session, save_session
 
 
 PROFILE = {'id': 7, 'first_name': 'Анна', 'last_name': 'Примерова',
@@ -63,6 +67,11 @@ class FakeSite:
 
 
 class ApplicationTests(unittest.TestCase):
+    def test_profile_stack_uses_resume_experience_and_normalizes_duplicates(self):
+        profile = {'skills': [{'name': 'Python'}], 'skills_detailed': [{'name': 'python'}, {'name': 'Django'}],
+                   'experience': [{'skills': [{'name': 'FastAPI'}, {'name': 'Django'}]}, None]}
+        self.assertEqual(profile_stack(profile), ['Python', 'Django', 'FastAPI'])
+
     def setUp(self):
         LOCAL.mkdir(exist_ok=True)
         folder = self.enterContext(TemporaryDirectory(dir=LOCAL))
@@ -93,6 +102,7 @@ class ApplicationTests(unittest.TestCase):
         result = self.run_site(site)
         self.assertEqual(result['failed'], 1)
         self.assertEqual(len(site.posts), 1)
+        self.assertTrue(result['rate_limited'])
 
     def test_stop_before_sending(self):
         site = FakeSite(stop=self.stop)
@@ -298,10 +308,20 @@ class TelegramTests(unittest.IsolatedAsyncioTestCase):
             await feed('0000')
             self.assertIn('Неверный', send.call_args.args[0].text)
             await feed('1234')
+            cid = bot_store.settings(42)['candidate_id']
+            for data in (f'category:{cid}:python', f'level:{cid}:python:middle'):
+                await dispatcher.feed_update(bot, Update.model_validate({'update_id': 2, 'callback_query': {
+                    'id': 'category-click', 'chat_instance': 'test', 'data': data,
+                    'from': {'id': 42, 'is_bot': False, 'first_name': 'Тест'},
+                    'message': {'message_id': 2, 'date': 0, 'chat': {'id': 42, 'type': 'private'},
+                                'from': {'id': 123456, 'is_bot': True, 'first_name': 'Бот'}}}}))
+            self.assertEqual(bot_store.settings(42)['category'], 'python')
+            self.assertEqual(bot_store.settings(42)['level'], 'middle')
             self.assertIn('сопроводительное письмо', send.call_args.args[0].text)
             await feed('Тестовое письмо')
             markup = send.call_args.args[0].reply_markup
-            self.assertEqual(markup.inline_keyboard[0][0].callback_data, RUN_ACTION)
+            first_id = bot_store.settings(42)['candidate_id']
+            self.assertEqual(markup.inline_keyboard[0][0].callback_data, f'{RUN_ACTION}:{first_id}')
             self.assertEqual(bot_store.settings(42)['letter'], 'Тестовое письмо')
             self.assertIsNone(bot_store.settings(43)['letter'])
             defaults = {'minimum': 1, 'pages': None, 'limit': None, 'exclude': []}
@@ -313,13 +333,13 @@ class TelegramTests(unittest.IsolatedAsyncioTestCase):
             await feed('по умолчанию')
             self.assertEqual(bot_store.settings(42)['filters'], defaults)
             callback = Update.model_validate({'update_id': 2, 'callback_query': {
-                'id': 'test-click', 'chat_instance': 'test', 'data': RUN_ACTION,
+                'id': 'test-click', 'chat_instance': 'test', 'data': f'{RUN_ACTION}:{first_id}',
                 'from': {'id': 42, 'is_bot': False, 'first_name': 'Тест'},
                 'message': {'message_id': 2, 'date': 0, 'chat': {'id': 42, 'type': 'private'},
                             'from': {'id': 123456, 'is_bot': True, 'first_name': 'Бот'}},
             }})
             await dispatcher.feed_update(bot, callback)
-            _, task = jobs[42]
+            _, task = jobs[42, first_id]
             await feed(RUN)
             self.assertIn('уже выполняется', send.call_args.args[0].text)
             await feed(STOP)
@@ -327,12 +347,432 @@ class TelegramTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(work.call_count, 1)
             self.assertTrue(bot_store.settings(42)['report']['result']['stopped'])
             self.assertIn('No new applications were sent.', send.call_args.args[0].text)
-            self.assertNotIn(42, jobs)
+            self.assertNotIn((42, first_id), jobs)
             bot_store.save_link(42, account_key(PROFILE), 'login-' + 'a' * 32)
             self.assertEqual(bot_store.settings(42)['letter'], 'Тестовое письмо')
             bot_store.save_link(42, 'another-account', 'login-' + 'b' * 32)
             self.assertIsNone(bot_store.settings(42)['letter'])
             self.assertIsNone(bot_store.settings(42)['report'])
+            self.assertEqual(bot_store.settings(42, first_id)['letter'], 'Тестовое письмо')
+
+    async def test_select_and_run_two_candidates_independently(self):
+        LOCAL.mkdir(exist_ok=True)
+        folder = self.enterContext(TemporaryDirectory(dir=LOCAL))
+        self.enterContext(patch.object(bot_store, 'BOT_DIR', Path(folder)))
+        send = self.enterContext(patch.object(Bot, '__call__', new_callable=AsyncMock))
+        first = bot_store.save_link(42, 'account-a', 'login-' + 'a' * 32, 'Анна')
+        bot_store.save(42, 'letter', 'Письмо Анны')
+        second = bot_store.save_link(42, 'account-b', 'login-' + 'b' * 32, 'Борис')
+        bot_store.save(42, 'letter', 'Письмо Бориса')
+        bot_store.save(42, 'query', 'Go')
+        jobs = {}
+        logins = Logins()
+        dispatcher = Dispatcher()
+        dispatcher.include_router(make_router(jobs, logins))
+        started = {first: Event(), second: Event()}
+        releases = {first: Event(), second: Event()}
+
+        def fake_run(user_id, prefs, stop, **kwargs):
+            candidate_id = prefs['candidate_id']
+            started[candidate_id].set()
+            releases[candidate_id].wait(15)
+            return {'found': candidate_id, 'applied': 0, 'skipped': candidate_id, 'failed': 0,
+                    'applications': [], 'errors': [], 'stopped': stop.is_set()}
+
+        work = self.enterContext(patch('bot.run_for_user', side_effect=fake_run))
+        tasks = []
+        async with Bot('123456:fake_test_token') as bot:
+            async def feed(text):
+                await dispatcher.feed_update(bot, Update.model_validate({'update_id': 1, 'message': {
+                    'message_id': 1, 'date': 0, 'chat': {'id': 42, 'type': 'private'},
+                    'from': {'id': 42, 'is_bot': False, 'first_name': 'Тест'}, 'text': text}}))
+
+            async def click(data, user_id=42):
+                await dispatcher.feed_update(bot, Update.model_validate({'update_id': 2, 'callback_query': {
+                    'id': 'test', 'chat_instance': 'test', 'data': data,
+                    'from': {'id': user_id, 'is_bot': False, 'first_name': 'Тест'},
+                    'message': {'message_id': 2, 'date': 0, 'chat': {'id': user_id, 'type': 'private'},
+                                'from': {'id': 123456, 'is_bot': True, 'first_name': 'Бот'}}}}))
+
+            try:
+                await feed(CANDIDATES)
+                await click(f'candidate:{first}')
+                await click(RUN_ACTION)
+                self.assertIn('/start', send.call_args.args[0].text)
+                self.assertFalse(jobs)
+                await click(f'{RUN_ACTION}:{first}')
+                tasks.append(jobs[42, first][1])
+                self.assertTrue(await asyncio.to_thread(started[first].wait, 2))
+                await click(f'candidate:{second}')
+                self.assertEqual(bot_store.settings(42)['letter'], 'Письмо Бориса')
+                await click(f'{RUN_ACTION}:{first}')
+                self.assertIn('Сначала выбери', send.call_args.args[0].text)
+                self.assertNotIn((42, second), jobs)
+                await feed(RUN)
+                tasks.append(jobs[42, second][1])
+                self.assertTrue(await asyncio.to_thread(started[second].wait, 2))
+                self.assertEqual(len(jobs), 2)
+                await feed(RUN)
+                self.assertEqual(len(jobs), 2)
+                await click(f'candidate:{first}', user_id=43)
+                self.assertIsNone(bot_store.settings(43)['account'])
+                await click(f'candidate:{first}')
+                await feed(STOP)
+                self.assertTrue(jobs[42, first][0].is_set())
+                self.assertFalse(jobs[42, second][0].is_set())
+                releases[second].set()
+                await asyncio.wait_for(tasks[1], 3)
+                self.assertIsNone(bot_store.settings(42, first)['report'])
+                self.assertEqual(bot_store.settings(42, second)['report']['result']['found'], second)
+                releases[first].set()
+                await asyncio.wait_for(tasks[0], 3)
+                self.assertEqual(bot_store.settings(42, first)['report']['result']['found'], first)
+                self.assertEqual(work.call_count, 2)
+                self.assertEqual(work.call_args_list[0].args[1]['letter'], 'Письмо Анны')
+                self.assertEqual(work.call_args_list[1].args[1]['letter'], 'Письмо Бориса')
+                await feed(ADD_CANDIDATE)
+                self.assertIn('email', send.call_args.args[0].text)
+            finally:
+                for event in releases.values():
+                    event.set()
+                await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def test_login_keeps_other_candidate_session(self):
+        LOCAL.mkdir(exist_ok=True)
+        folder = self.enterContext(TemporaryDirectory(dir=LOCAL))
+        self.enterContext(patch.object(bot_store, 'BOT_DIR', Path(folder)))
+        first_tag = 'login-' + 'a' * 32
+        second_tag = 'login-' + 'b' * 32
+        first = bot_store.save_link(42, account_key(PROFILE), first_tag, 'Анна')
+        bot_store.save(42, 'letter', 'Письмо Анны')
+        logins = Logins()
+        remove = self.enterContext(patch('bot_auth.remove_profile'))
+
+        async def verify(profile, tag):
+            timer = asyncio.create_task(asyncio.sleep(60))
+            flow = SimpleNamespace(tag=tag, attempts=0, timer=timer,
+                                   verify_code=AsyncMock(return_value=profile), close=AsyncMock())
+            logins.pending[42] = flow
+            try:
+                self.assertTrue(await logins.verify(42, '1234'))
+                flow.close.assert_awaited_once_with(keep=True)
+            finally:
+                timer.cancel()
+                await asyncio.gather(timer, return_exceptions=True)
+
+        await verify({**PROFILE, 'id': 8, 'first_name': 'Борис'}, second_tag)
+        remove.assert_not_called()
+        second = bot_store.settings(42)['candidate_id']
+        bot_store.save(42, 'letter', 'Письмо Бориса')
+        await verify(PROFILE, 'login-' + 'c' * 32)
+        remove.assert_called_once_with(42, first_tag)
+        self.assertEqual(bot_store.settings(42)['candidate_id'], first)
+        self.assertEqual(bot_store.settings(42)['letter'], 'Письмо Анны')
+        self.assertEqual(bot_store.settings(42, second)['profile_tag'], second_tag)
+        self.assertEqual(bot_store.settings(42, second)['letter'], 'Письмо Бориса')
+
+    async def test_refresh_rejects_wrong_account_without_losing_saved_candidate(self):
+        LOCAL.mkdir(exist_ok=True)
+        folder = self.enterContext(TemporaryDirectory(dir=LOCAL))
+        self.enterContext(patch.object(bot_store, 'BOT_DIR', Path(folder)))
+        cid = bot_store.save_link(42, 'saved-account', 'login-' + 'a' * 32, 'Анна')
+        bot_store.save(42, 'letter', 'Сохранённое письмо')
+        timer = asyncio.create_task(asyncio.sleep(60))
+        flow = SimpleNamespace(tag='login-' + 'b' * 32, attempts=0, timer=timer,
+                               expected_account='saved-account', verify_code=AsyncMock(return_value=PROFILE),
+                               close=AsyncMock())
+        logins = Logins()
+        logins.pending[42] = flow
+        try:
+            with self.assertRaisesRegex(GetmatchError, 'другому аккаунту'):
+                await logins.verify(42, '1234')
+        finally:
+            timer.cancel()
+            await asyncio.gather(timer, return_exceptions=True)
+        self.assertEqual(bot_store.settings(42)['candidate_id'], cid)
+        self.assertEqual(bot_store.settings(42)['letter'], 'Сохранённое письмо')
+        flow.close.assert_awaited_once_with()
+
+
+class BatchTelegramTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        # These tests cover queue order/skip semantics with one worker. Parallel
+        # overlap, cancellation and rate limits are covered in test_parallel_batch.
+        from search_config import load_config
+        config = load_config()
+        config['batch_concurrency'] = 1
+        self.enterContext(patch('bot.load_config', return_value=config))
+        LOCAL.mkdir(exist_ok=True)
+        folder = self.enterContext(TemporaryDirectory(dir=LOCAL))
+        self.enterContext(patch.object(bot_store, 'BOT_DIR', Path(folder)))
+        self.send = self.enterContext(patch.object(Bot, '__call__', new_callable=AsyncMock))
+        self.bot = await self.enterAsyncContext(Bot('123456:fake_test_token'))
+        self.jobs = {}
+        self.batches = {}
+        self.logins = Logins()
+        self.dispatcher = Dispatcher()
+        self.dispatcher.include_router(make_router(self.jobs, self.logins, self.batches))
+        self.ids = []
+        for index in range(4):
+            candidate_id = bot_store.save_link(42, f'account-{index}', 'login-' + str(index) * 32, f'Кандидат {index}')
+            self.ids.append(candidate_id)
+            bot_store.save(42, 'letter', f'Письмо {index}')
+            bot_store.save(42, 'query', 'ручной запрос')
+            bot_store.save(42, 'stack', ['Ручной стек'])
+            bot_store.save(42, 'filters', {'minimum': 1, 'pages': 1, 'limit': 1, 'exclude': ['Lead']})
+
+    async def feed(self, text):
+        await self.dispatcher.feed_update(self.bot, Update.model_validate({'update_id': 1, 'message': {
+            'message_id': 1, 'date': 0, 'chat': {'id': 42, 'type': 'private'},
+            'from': {'id': 42, 'is_bot': False, 'first_name': 'Тест'}, 'text': text}}))
+
+    async def click(self, data):
+        await self.dispatcher.feed_update(self.bot, Update.model_validate({'update_id': 2, 'callback_query': {
+            'id': 'test', 'chat_instance': 'test', 'data': data,
+            'from': {'id': 42, 'is_bot': False, 'first_name': 'Тест'},
+            'message': {'message_id': 2, 'date': 0, 'chat': {'id': 42, 'type': 'private'},
+                        'from': {'id': 123456, 'is_bot': True, 'first_name': 'Бот'}}}}))
+
+    def result(self, stop):
+        return {'found': 2, 'applied': 1, 'skipped': 1, 'failed': 0,
+                'applications': [], 'errors': [], 'stopped': stop.is_set()}
+
+    async def test_group_button_uses_automatic_snapshots_and_continues_after_failure(self):
+        started, release = Event(), Event()
+        bot_store.save(42, 'letter', None, candidate_id=self.ids[2])
+
+        def worker(user_id, prefs, stop, **kwargs):
+            self.assertEqual(user_id, 42)
+            self.assertEqual(prefs['filters'], bot_store.default_filters())
+            self.assertIsNone(prefs['query'])
+            self.assertEqual(prefs['stack'], [])
+            if prefs['candidate_id'] == self.ids[0]:
+                started.set()
+                release.wait(10)
+            if prefs['candidate_id'] == self.ids[1]:
+                self.assertEqual(prefs['letter'], 'Письмо 1')
+                raise RuntimeError('mock site failure')
+            return self.result(stop)
+
+        work = self.enterContext(patch('bot.run_for_user', side_effect=worker))
+        await self.click(RUN_ALL_ACTION)
+        task = self.batches[42][1]
+        try:
+            self.assertTrue(await asyncio.to_thread(started.wait, 2))
+            self.assertEqual(len(self.jobs), 4)
+            await self.feed(RUN_ALL)
+            self.assertIn('активный запуск', self.send.call_args.args[0].text)
+            self.assertIs(self.batches[42][1], task)
+            await self.click(f'candidate:{self.ids[1]}')
+            await self.feed(RUN)
+            self.assertIn('групповой запуск', self.send.call_args.args[0].text)
+            bot_store.save(42, 'letter', 'Новое письмо после запуска', candidate_id=self.ids[1])
+        finally:
+            release.set()
+            await asyncio.wait_for(task, 5)
+        self.assertEqual(work.call_count, 3)
+        self.assertEqual(self.jobs, {})
+        self.assertEqual(self.batches, {})
+        reports = [bot_store.settings(42, cid)['report'] for cid in self.ids]
+        self.assertEqual([item['result']['applied'] for item in reports], [1, 0, 0, 1])
+        self.assertIn('сопроводительное письмо', reports[2]['result']['errors'][0])
+        self.assertIn('Подтверждено новых откликов: 2', self.send.call_args.args[0].text)
+        self.assertEqual(bot_store.settings(42, self.ids[0])['query'], 'ручной запрос')
+
+    async def test_stop_all_does_not_start_remaining_candidates(self):
+        started = Event()
+
+        def worker(user_id, prefs, stop, **kwargs):
+            started.set()
+            stop.wait(10)
+            return self.result(stop)
+
+        work = self.enterContext(patch('bot.run_for_user', side_effect=worker))
+        await self.feed(RUN_ALL)
+        task = self.batches[42][1]
+        try:
+            self.assertTrue(await asyncio.to_thread(started.wait, 2))
+            await self.feed(STOP_ALL)
+        finally:
+            for stop, _ in self.jobs.values():
+                stop.set()
+            self.batches[42][0].set()
+            await asyncio.wait_for(task, 5)
+        self.assertEqual(work.call_count, 1)
+        self.assertTrue(bot_store.settings(42, self.ids[0])['report']['result']['stopped'])
+        self.assertIsNone(bot_store.settings(42, self.ids[1])['report'])
+        self.assertEqual(self.jobs, {})
+        self.assertEqual(self.batches, {})
+
+    async def test_site_rate_limit_stops_the_entire_batch(self):
+        def worker(user_id, prefs, stop, **kwargs):
+            report = self.result(stop)
+            report.update(applied=0, failed=1, rate_limited=True)
+            return report
+
+        work = self.enterContext(patch('bot.run_for_user', side_effect=worker))
+        await self.feed(RUN_ALL)
+        task = self.batches[42][1]
+        await asyncio.wait_for(task, 5)
+        self.assertEqual(work.call_count, 1)
+        self.assertIsNone(bot_store.settings(42, self.ids[1])['report'])
+        self.assertEqual(self.jobs, {})
+        self.assertEqual(self.batches, {})
+
+    async def test_delete_requires_confirmation_and_keeps_other_candidates(self):
+        await self.feed(DELETE)
+        self.assertEqual(len(bot_store.candidates(42)), 4)
+        await self.click('cancel_delete')
+        self.assertEqual(len(bot_store.candidates(42)), 4)
+        await self.feed(DELETE)
+        self.assertEqual(self.send.call_args.args[0].reply_markup.inline_keyboard[0][0].callback_data,
+                         f'delete_candidate:{self.ids[-1]}')
+        await self.click(f'delete_candidate:{self.ids[-1]}')
+        self.assertEqual(len(bot_store.candidates(42)), 3)
+        self.assertEqual(bot_store.settings(42)['candidate_id'], self.ids[0])
+        self.assertEqual(bot_store.settings(42)['letter'], 'Письмо 0')
+        new_id = bot_store.save_link(42, 'replacement', 'login-' + 'e' * 32, 'Новый')
+        self.assertGreater(new_id, self.ids[-1])
+
+    async def test_refresh_button_binds_login_to_selected_account(self):
+        self.logins.request = AsyncMock(return_value='email')
+        selected = bot_store.settings(42)
+        await self.feed(RELOGIN)
+        await self.feed('test@example.invalid')
+        self.logins.request.assert_awaited_once_with(42, 'test@example.invalid', expected_account=selected['account'])
+        self.assertEqual(len(bot_store.candidates(42)), 4)
+        await self.feed(DELETE)
+        self.assertIn('Заверши вход', self.send.call_args.args[0].text)
+
+
+class CandidateStorageTests(unittest.TestCase):
+    def test_migrates_legacy_user_and_preserves_settings_after_restart(self):
+        LOCAL.mkdir(exist_ok=True)
+        folder = self.enterContext(TemporaryDirectory(dir=LOCAL))
+        self.enterContext(patch.object(bot_store, 'BOT_DIR', Path(folder)))
+        with bot_store.connection() as db:
+            db.execute('INSERT INTO users VALUES (?, ?, ?, ?, ?, ?, ?)', (
+                42, '{"account":"legacy", "profile_tag":"login-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}',
+                'Письмо', 'Python', '["Python"]', '{"minimum":1,"pages":5,"limit":1,"exclude":[]}',
+                '{"query":"Python","result":{"applied":1}}',
+            ))
+        first = bot_store.settings(42)
+        self.assertEqual(first['account'], 'legacy')
+        self.assertEqual(first['letter'], 'Письмо')
+        self.assertEqual(first['report']['result']['applied'], 1)
+        self.assertEqual(first['filters']['limit'], 1)
+        second_id = bot_store.save_link(42, 'new', 'login-' + 'b' * 32, 'Новый')
+        bot_store.save(42, 'letter', 'Новое письмо')
+        self.assertEqual(len(bot_store.candidates(42)), 2)
+        bot_store.select_candidate(42, first['candidate_id'])
+        self.assertEqual(bot_store.settings(42), first)
+        self.assertEqual(bot_store.settings(42, second_id)['letter'], 'Новое письмо')
+        same_id = bot_store.save_link(42, 'new', 'login-' + 'c' * 32, 'Новый')
+        self.assertEqual(same_id, second_id)
+        self.assertEqual(bot_store.settings(42)['letter'], 'Новое письмо')
+        self.assertEqual(len(bot_store.candidates(42)), 2)
+        for action in (
+            lambda: bot_store.select_candidate(43, second_id),
+            lambda: bot_store.settings(43, second_id),
+            lambda: bot_store.save(43, 'letter', 'Чужое письмо', candidate_id=second_id),
+        ):
+            with self.assertRaises(ValueError):
+                action()
+        self.assertEqual(bot_store.browser_dir(42, first['profile_tag']).name, first['profile_tag'])
+
+    def test_expired_login_keeps_candidate_until_explicit_delete(self):
+        LOCAL.mkdir(exist_ok=True)
+        folder = self.enterContext(TemporaryDirectory(dir=LOCAL))
+        self.enterContext(patch.object(bot_store, 'BOT_DIR', Path(folder)))
+        cid = bot_store.save_link(42, account_key(PROFILE), 'login-' + 'a' * 32, 'Анна')
+        bot_store.save(42, 'letter', 'Письмо')
+        site = FakeSite()
+        site.get = lambda *args, **kwargs: Response({}, 401)
+        report = run_applications(site, bot_store.settings(42), Event(), Path(folder) / 'sent.sqlite3')
+        self.assertIn('Обновить вход', report['errors'][0])
+        self.assertEqual(bot_store.settings(42)['candidate_id'], cid)
+        self.assertEqual(bot_store.settings(42)['letter'], 'Письмо')
+        with self.assertRaises(ValueError):
+            bot_store.delete_candidate(43, cid)
+        deleted = bot_store.delete_candidate(42, cid)
+        self.assertEqual(deleted['candidate_id'], cid)
+        self.assertEqual(bot_store.candidates(42), [])
+        self.assertIsNone(bot_store.settings(42)['account'])
+        new_id = bot_store.save_link(42, 'new-account', 'login-' + 'b' * 32, 'Новый')
+        self.assertGreater(new_id, cid)
+        with self.assertRaises(ValueError):
+            bot_store.settings(42, cid)
+
+
+@unittest.skipUnless(os.name == 'nt', 'Windows DPAPI')
+class SessionStorageTests(unittest.TestCase):
+    def test_encrypted_state_survives_restart_with_session_cookie(self):
+        from playwright.sync_api import sync_playwright
+
+        LOCAL.mkdir(exist_ok=True)
+        folder = Path(self.enterContext(TemporaryDirectory(dir=LOCAL)))
+        state = {'cookies': [{'name': 'test_login', 'value': 'test-only-secret', 'domain': 'example.invalid',
+                              'path': '/', 'expires': -1, 'httpOnly': True, 'secure': True, 'sameSite': 'Lax'}],
+                 'origins': []}
+        save_session(folder, state)
+        self.assertNotIn(b'test-only-secret', (folder / 'session.dpapi').read_bytes())
+        with sync_playwright() as playwright:
+            for _ in range(2):
+                context = playwright.chromium.launch_persistent_context(folder / 'browser', channel='msedge', headless=True)
+                try:
+                    context.set_storage_state(load_session(folder))
+                    self.assertEqual(context.cookies('https://example.invalid')[0]['value'], 'test-only-secret')
+                    save_session(folder, context.storage_state(indexed_db=True))
+                finally:
+                    context.close()
+        self.assertEqual(load_session(folder)['cookies'][0]['expires'], -1)
+
+    def test_corrupt_snapshot_reports_relogin_without_deleting_it(self):
+        LOCAL.mkdir(exist_ok=True)
+        folder = Path(self.enterContext(TemporaryDirectory(dir=LOCAL)))
+        path = folder / 'session.dpapi'
+        path.write_bytes(b'corrupt')
+        with self.assertRaisesRegex(GetmatchError, 'Кандидат сохранён'):
+            load_session(folder)
+        self.assertEqual(path.read_bytes(), b'corrupt')
+
+
+class LoginResponseTests(unittest.IsolatedAsyncioTestCase):
+    def test_otp_status_and_delivery(self):
+        self.assertEqual(otp_result(200, {'password': False, 'sent_tg': False}), 'email')
+        self.assertEqual(otp_result(200, {'sent_tg': True}), 'telegram')
+        for status in (400, 401, 403, 404, 429, 500):
+            with self.subTest(status=status), self.assertRaisesRegex(GetmatchError, str(status)):
+                otp_result(status, {})
+        with self.assertRaisesRegex(GetmatchError, 'парол'):
+            otp_result(200, {'password': True})
+        with self.assertRaises(GetmatchError):
+            otp_result(200, [])
+
+    def test_waits_for_correct_site_request(self):
+        response = SimpleNamespace(url='https://getmatch.ru/api/auth/otp', request=SimpleNamespace(method='POST'))
+        self.assertTrue(is_otp_response(response))
+        response.url = 'https://unrelated.example/api/auth/otp'
+        self.assertFalse(is_otp_response(response))
+        response.url = 'https://getmatch.ru/api/auth/otp'
+        response.request.method = 'GET'
+        self.assertFalse(is_otp_response(response))
+
+    async def test_rejected_login_closes_profile_without_replacing_existing_account(self):
+        LOCAL.mkdir(exist_ok=True)
+        folder = self.enterContext(TemporaryDirectory(dir=LOCAL))
+        self.enterContext(patch.object(bot_store, 'BOT_DIR', Path(folder)))
+        candidate_id = bot_store.save_link(42, 'existing-account', 'login-' + 'a' * 32, 'Анна')
+        flow = SimpleNamespace(request_code=AsyncMock(side_effect=GetmatchError('HTTP 404')),
+                               close=AsyncMock())
+        logins = Logins()
+        with patch('bot_auth.LoginFlow', return_value=flow):
+            with self.assertRaisesRegex(GetmatchError, '404'):
+                await logins.request(42, 'test@example.invalid')
+        self.assertNotIn(42, logins.pending)
+        flow.close.assert_awaited_once_with()
+        self.assertEqual(bot_store.settings(42)['candidate_id'], candidate_id)
+        self.assertEqual(bot_store.settings(42)['profile_tag'], 'login-' + 'a' * 32)
 
 
 if __name__ == '__main__':
