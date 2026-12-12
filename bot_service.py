@@ -1,6 +1,7 @@
 from collections import Counter
 from contextlib import closing, contextmanager, suppress
 from hashlib import sha256
+import os
 from pathlib import Path
 import re
 import sqlite3
@@ -65,13 +66,20 @@ def python_developer(offer: dict) -> bool:
     return bool(PYTHON_TECH_PATTERN.search(' '.join([description, *tags])))
 
 
+def browser_profile_options(folder: Path) -> dict:
+    if os.name == 'nt':
+        return {'user_data_dir': folder, 'channel': 'msedge'}
+    # Playwright owns the temporary Chromium profile. Only the encrypted snapshot is kept.
+    return {'user_data_dir': '', 'channel': 'chromium'}
+
+
 @contextmanager
 def user_browser(user_id: int, *, headless: bool = True, profile_tag: str | None = None):
     folder = browser_dir(user_id, profile_tag)
     folder.parent.mkdir(parents=True, exist_ok=True)
     with sync_playwright() as playwright:
         context = playwright.chromium.launch_persistent_context(
-            folder, channel='msedge', headless=headless, timeout=20000,
+            **browser_profile_options(folder), headless=headless, timeout=20000,
         )
         try:
             state = load_session(folder)
@@ -129,7 +137,7 @@ def message_for(error: Exception) -> str:
             return 'Getmatch ограничил частоту запросов. Повторите позже.'
         return f'Getmatch вернул ошибку HTTP {error.status}.'
     if isinstance(error, PlaywrightError):
-        return 'Проверьте соединение, Edge и доступность профиля браузера.'
+        return 'Проверьте соединение и доступность браузера.'
     if isinstance(error, GetmatchError):
         return str(error)
     return 'Не удалось завершить операцию. Проверьте файлы проекта и попробуйте снова.'

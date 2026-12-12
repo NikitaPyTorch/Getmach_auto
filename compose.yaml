@@ -1,0 +1,16 @@
+name: getmatch
+
+services:
+  bot:
+    build: .
+    init: true
+    restart: unless-stopped
+    shm_size: 512m
+    environment:
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      GETMATCH_SESSION_KEY: ${GETMATCH_SESSION_KEY:-}
+    volumes:
+      - bot-data:/app/.local
+
+volumes:
+  bot-data:

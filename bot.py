@@ -2,6 +2,7 @@ import argparse
 import asyncio
 from contextlib import suppress
 from datetime import datetime
+import logging
 from os import getenv
 import sqlite3
 from threading import Event
@@ -24,6 +25,7 @@ from bot_store import candidates, default_filters, delete_candidate, save, save_
 from bot_schedule import DailyScheduler, advance_schedule, configure_schedule, schedule_settings, schedule_zone
 from main import ROOT, GetmatchError
 from search_config import load_config
+from session_store import validate_session_config
 
 
 AUTH = '🔐 Авторизоваться'
@@ -809,21 +811,24 @@ def main() -> None:
     parser = argparse.ArgumentParser(description='Telegram-бот Getmatch')
     parser.add_argument('--login', type=int, metavar='TELEGRAM_ID')
     args = parser.parse_args()
+    load_dotenv(ROOT / '.env')
     if args.login is not None:
         if not 0 < args.login < 2**63:
             parser.error('Укажите корректный Telegram ID.')
         try:
+            validate_session_config()
             link_account(args.login)
         except Exception as error:
             parser.exit(1, f'{message_for(error)}\n')
         print('Кандидат подключён. Откройте список «Кандидаты» в боте.')
         return
-    load_dotenv(ROOT / '.env')
     token = getenv('TELEGRAM_BOT_TOKEN', '').strip()
     if not token:
         parser.exit(1, 'Укажите TELEGRAM_BOT_TOKEN в файле .env.\n')
     try:
         load_config()
+        validate_session_config()
+        logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
         asyncio.run(polling(token))
     except GetmatchError as error:
         parser.exit(1, f'{error}\n')

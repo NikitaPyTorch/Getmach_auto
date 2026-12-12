@@ -313,7 +313,7 @@ class TelegramTests(unittest.IsolatedAsyncioTestCase):
                 await dispatcher.feed_update(bot, Update.model_validate({'update_id': 2, 'callback_query': {
                     'id': 'category-click', 'chat_instance': 'test', 'data': data,
                     'from': {'id': 42, 'is_bot': False, 'first_name': 'Тест'},
-                    'message': {'message_id': 2, 'date': 0, 'chat': {'id': 42, 'type': 'private'},
+                    'message': {'message_id': 2, 'date': 1, 'chat': {'id': 42, 'type': 'private'},
                                 'from': {'id': 123456, 'is_bot': True, 'first_name': 'Бот'}}}}))
             self.assertEqual(bot_store.settings(42)['category'], 'python')
             self.assertEqual(bot_store.settings(42)['level'], 'middle')
@@ -335,7 +335,7 @@ class TelegramTests(unittest.IsolatedAsyncioTestCase):
             callback = Update.model_validate({'update_id': 2, 'callback_query': {
                 'id': 'test-click', 'chat_instance': 'test', 'data': f'{RUN_ACTION}:{first_id}',
                 'from': {'id': 42, 'is_bot': False, 'first_name': 'Тест'},
-                'message': {'message_id': 2, 'date': 0, 'chat': {'id': 42, 'type': 'private'},
+                'message': {'message_id': 2, 'date': 1, 'chat': {'id': 42, 'type': 'private'},
                             'from': {'id': 123456, 'is_bot': True, 'first_name': 'Бот'}},
             }})
             await dispatcher.feed_update(bot, callback)
@@ -391,7 +391,7 @@ class TelegramTests(unittest.IsolatedAsyncioTestCase):
                 await dispatcher.feed_update(bot, Update.model_validate({'update_id': 2, 'callback_query': {
                     'id': 'test', 'chat_instance': 'test', 'data': data,
                     'from': {'id': user_id, 'is_bot': False, 'first_name': 'Тест'},
-                    'message': {'message_id': 2, 'date': 0, 'chat': {'id': user_id, 'type': 'private'},
+                    'message': {'message_id': 2, 'date': 1, 'chat': {'id': user_id, 'type': 'private'},
                                 'from': {'id': 123456, 'is_bot': True, 'first_name': 'Бот'}}}}))
 
             try:
@@ -530,7 +530,7 @@ class BatchTelegramTests(unittest.IsolatedAsyncioTestCase):
         await self.dispatcher.feed_update(self.bot, Update.model_validate({'update_id': 2, 'callback_query': {
             'id': 'test', 'chat_instance': 'test', 'data': data,
             'from': {'id': 42, 'is_bot': False, 'first_name': 'Тест'},
-            'message': {'message_id': 2, 'date': 0, 'chat': {'id': 42, 'type': 'private'},
+            'message': {'message_id': 2, 'date': 1, 'chat': {'id': 42, 'type': 'private'},
                         'from': {'id': 123456, 'is_bot': True, 'first_name': 'Бот'}}}}))
 
     def result(self, stop):

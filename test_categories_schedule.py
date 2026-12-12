@@ -214,7 +214,7 @@ class ScheduleTelegramTests(unittest.IsolatedAsyncioTestCase):
         await self.dispatcher.feed_update(self.bot, Update.model_validate({'update_id': 2, 'callback_query': {
             'id': 'test', 'chat_instance': 'test', 'data': data,
             'from': {'id': 42, 'is_bot': False, 'first_name': 'Тест'},
-            'message': {'message_id': 2, 'date': 0, 'chat': {'id': 42, 'type': 'private'},
+            'message': {'message_id': 2, 'date': 1, 'chat': {'id': 42, 'type': 'private'},
                         'from': {'id': 123456, 'is_bot': True, 'first_name': 'Бот'}}}}))
 
     async def test_scheduled_batch_uses_each_category_and_never_repeats_after_restart(self):

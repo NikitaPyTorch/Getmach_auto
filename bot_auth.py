@@ -9,7 +9,7 @@ from uuid import uuid4
 from playwright.async_api import Error as BrowserError, async_playwright
 
 import bot_store
-from bot_service import account_key
+from bot_service import account_key, browser_profile_options
 from bot_store import browser_dir, candidates, save_link
 from main import HEADERS, SITE, GetmatchError
 from session_store import save_session
@@ -19,7 +19,7 @@ EMAIL = re.compile(r'[A-Za-z0-9.!#$%&\x27*+/=?^_\x60{|}~-]+@[A-Za-z0-9-]+(?:\.[A
 CODE = re.compile(r'[0-9]{4}')
 CODE_INPUT = 'input[autocomplete="one-time-code"]:visible'
 LOGIN_FAILURES = {
-    'browser': 'Не удалось запустить Edge для входа. Закрой лишние процессы бота и повтори.',
+    'browser': 'Не удалось запустить браузер для входа. Проверь, что он установлен и доступен боту.',
     'page': 'Страница Getmatch не загрузилась. Проверь доступ к getmatch.ru и повтори.',
     'form': 'Форма входа Getmatch не открылась. Попробуй повторить вход позже.',
     'request': 'Getmatch не ответил на запрос кода. Подожди минуту и повтори вход.',
@@ -91,7 +91,7 @@ class LoginFlow:
         try:
             self.playwright = await async_playwright().start()
             self.context = await self.playwright.chromium.launch_persistent_context(
-                folder, channel='msedge', headless=True, timeout=20000,
+                **browser_profile_options(folder), headless=True, timeout=20000,
             )
             self.page = self.context.pages[0] if self.context.pages else await self.context.new_page()
             stage = 'page'
