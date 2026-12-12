@@ -12,11 +12,12 @@ from urllib.parse import parse_qs, urlsplit
 
 from aiogram import Bot, Dispatcher
 from aiogram.types import Update
+from playwright.async_api import TimeoutError as BrowserTimeoutError
 
 from bot import (ADD_CANDIDATE, AUTH, CANDIDATES, FILTERS, RUN, RUN_ACTION,
                  RUN_ALL, RUN_ALL_ACTION, STOP, STOP_ALL, DELETE, RELOGIN, make_router)
 import bot_store
-from bot_auth import Logins, is_otp_response, otp_result
+from bot_auth import LoginFlow, Logins, is_otp_response, otp_result
 from bot_service import account_key, profile_stack, run_applications
 from main import LOCAL, GetmatchError, demo_offers, get_offers
 from session_store import load_session, save_session
@@ -738,6 +739,26 @@ class SessionStorageTests(unittest.TestCase):
 
 
 class LoginResponseTests(unittest.IsolatedAsyncioTestCase):
+    async def test_login_form_retries_only_if_the_email_field_stays_hidden(self):
+        for delayed_form in (False, True):
+            with self.subTest(delayed_form=delayed_form):
+                button = SimpleNamespace(click=AsyncMock())
+                email = SimpleNamespace(
+                    is_visible=AsyncMock(return_value=False),
+                    wait_for=AsyncMock(side_effect=BrowserTimeoutError('field hidden') if delayed_form else None),
+                    fill=AsyncMock(),
+                )
+                flow = LoginFlow(42)
+                flow.page = SimpleNamespace(
+                    locator=lambda _: email,
+                    get_by_role=lambda *args, **kwargs: SimpleNamespace(
+                        filter=lambda **kwargs: SimpleNamespace(first=button),
+                    ),
+                )
+                await flow.fill_login_email('test@example.invalid')
+                self.assertEqual(button.click.await_count, 2 if delayed_form else 1)
+                email.fill.assert_awaited_once_with('test@example.invalid', timeout=15000)
+
     def test_otp_status_and_delivery(self):
         self.assertEqual(otp_result(200, {'password': False, 'sent_tg': False}), 'email')
         self.assertEqual(otp_result(200, {'sent_tg': True}), 'telegram')

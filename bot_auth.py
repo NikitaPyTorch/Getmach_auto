@@ -6,7 +6,7 @@ from time import monotonic
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from playwright.async_api import Error as BrowserError, async_playwright
+from playwright.async_api import Error as BrowserError, TimeoutError as BrowserTimeoutError, async_playwright
 
 import bot_store
 from bot_service import account_key, browser_profile_options
@@ -84,6 +84,19 @@ class LoginFlow:
         self.destination = 'email'
         self.expected_account = None
 
+    async def fill_login_email(self, email: str) -> None:
+        field = self.page.locator('input[name="login_username"]:visible')
+        if not await field.is_visible():
+            button = self.page.get_by_role('button', name='Войти', exact=True).filter(visible=True).first
+            await button.click(timeout=15000)
+            try:
+                await field.wait_for(timeout=4000)
+            except BrowserTimeoutError:
+                # The login button can render before Getmatch installs its click handler.
+                if not await field.is_visible():
+                    await button.click(timeout=10000)
+        await field.fill(email, timeout=15000)
+
     async def request_code(self, email: str) -> None:
         folder = browser_dir(self.user_id, self.tag)
         folder.parent.mkdir(parents=True, exist_ok=True)
@@ -97,8 +110,7 @@ class LoginFlow:
             stage = 'page'
             await self.page.goto(SITE + '/vacancies', wait_until='domcontentloaded', timeout=30000)
             stage = 'form'
-            await self.page.get_by_role('button', name='Войти', exact=True).filter(visible=True).first.click(timeout=15000)
-            await self.page.locator('input[name="login_username"]:visible').fill(email, timeout=15000)
+            await self.fill_login_email(email)
             stage = 'request'
             async with self.page.expect_response(is_otp_response, timeout=20000) as event:
                 await self.page.get_by_role('button', name='Войти по коду', exact=True).click(timeout=10000)
