@@ -739,6 +739,21 @@ class SessionStorageTests(unittest.TestCase):
 
 
 class LoginResponseTests(unittest.IsolatedAsyncioTestCase):
+    async def test_login_page_retries_a_transient_navigation_failure(self):
+        flow = LoginFlow(42)
+        flow.page = SimpleNamespace(goto=AsyncMock(side_effect=[
+            BrowserTimeoutError('navigation timeout'), SimpleNamespace(status=200),
+        ]))
+        await flow.open_login_page()
+        self.assertEqual(flow.page.goto.await_count, 2)
+
+    async def test_login_page_does_not_retry_rate_limiting(self):
+        flow = LoginFlow(42)
+        flow.page = SimpleNamespace(goto=AsyncMock(return_value=SimpleNamespace(status=429)))
+        with self.assertRaisesRegex(GetmatchError, 'HTTP 429'):
+            await flow.open_login_page()
+        self.assertEqual(flow.page.goto.await_count, 1)
+
     async def test_login_form_retries_only_if_the_email_field_stays_hidden(self):
         for delayed_form in (False, True):
             with self.subTest(delayed_form=delayed_form):

@@ -84,6 +84,17 @@ class LoginFlow:
         self.destination = 'email'
         self.expected_account = None
 
+    async def open_login_page(self) -> None:
+        url = SITE + '/vacancies'
+        try:
+            response = await self.page.goto(url, wait_until='commit', timeout=15000)
+        except BrowserError as error:
+            if not isinstance(error, BrowserTimeoutError) and 'net::ERR_CONNECTION_REFUSED' not in str(error):
+                raise
+            response = await self.page.goto(url, wait_until='commit', timeout=15000)
+        if response is not None and response.status >= 400:
+            raise GetmatchError(f'Getmatch вернул HTTP {response.status} при открытии страницы входа.')
+
     async def fill_login_email(self, email: str) -> None:
         field = self.page.locator('input[name="login_username"]:visible')
         if not await field.is_visible():
@@ -108,7 +119,7 @@ class LoginFlow:
             )
             self.page = self.context.pages[0] if self.context.pages else await self.context.new_page()
             stage = 'page'
-            await self.page.goto(SITE + '/vacancies', wait_until='domcontentloaded', timeout=30000)
+            await self.open_login_page()
             stage = 'form'
             await self.fill_login_email(email)
             stage = 'request'
