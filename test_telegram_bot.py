@@ -12,11 +12,12 @@ from urllib.parse import parse_qs, urlsplit
 
 from aiogram import Bot, Dispatcher
 from aiogram.types import Update
+from playwright.async_api import TimeoutError as BrowserTimeoutError
 
 from bot import (ADD_CANDIDATE, AUTH, CANDIDATES, FILTERS, RUN, RUN_ACTION,
                  RUN_ALL, RUN_ALL_ACTION, STOP, STOP_ALL, DELETE, RELOGIN, make_router)
 import bot_store
-from bot_auth import Logins, is_otp_response, otp_result
+from bot_auth import LoginFlow, Logins, is_otp_response, otp_result
 from bot_service import account_key, profile_stack, run_applications
 from main import LOCAL, GetmatchError, demo_offers, get_offers
 from session_store import load_session, save_session
@@ -313,7 +314,7 @@ class TelegramTests(unittest.IsolatedAsyncioTestCase):
                 await dispatcher.feed_update(bot, Update.model_validate({'update_id': 2, 'callback_query': {
                     'id': 'category-click', 'chat_instance': 'test', 'data': data,
                     'from': {'id': 42, 'is_bot': False, 'first_name': 'Тест'},
-                    'message': {'message_id': 2, 'date': 0, 'chat': {'id': 42, 'type': 'private'},
+                    'message': {'message_id': 2, 'date': 1, 'chat': {'id': 42, 'type': 'private'},
                                 'from': {'id': 123456, 'is_bot': True, 'first_name': 'Бот'}}}}))
             self.assertEqual(bot_store.settings(42)['category'], 'python')
             self.assertEqual(bot_store.settings(42)['level'], 'middle')
@@ -335,7 +336,7 @@ class TelegramTests(unittest.IsolatedAsyncioTestCase):
             callback = Update.model_validate({'update_id': 2, 'callback_query': {
                 'id': 'test-click', 'chat_instance': 'test', 'data': f'{RUN_ACTION}:{first_id}',
                 'from': {'id': 42, 'is_bot': False, 'first_name': 'Тест'},
-                'message': {'message_id': 2, 'date': 0, 'chat': {'id': 42, 'type': 'private'},
+                'message': {'message_id': 2, 'date': 1, 'chat': {'id': 42, 'type': 'private'},
                             'from': {'id': 123456, 'is_bot': True, 'first_name': 'Бот'}},
             }})
             await dispatcher.feed_update(bot, callback)
@@ -391,7 +392,7 @@ class TelegramTests(unittest.IsolatedAsyncioTestCase):
                 await dispatcher.feed_update(bot, Update.model_validate({'update_id': 2, 'callback_query': {
                     'id': 'test', 'chat_instance': 'test', 'data': data,
                     'from': {'id': user_id, 'is_bot': False, 'first_name': 'Тест'},
-                    'message': {'message_id': 2, 'date': 0, 'chat': {'id': user_id, 'type': 'private'},
+                    'message': {'message_id': 2, 'date': 1, 'chat': {'id': user_id, 'type': 'private'},
                                 'from': {'id': 123456, 'is_bot': True, 'first_name': 'Бот'}}}}))
 
             try:
@@ -530,7 +531,7 @@ class BatchTelegramTests(unittest.IsolatedAsyncioTestCase):
         await self.dispatcher.feed_update(self.bot, Update.model_validate({'update_id': 2, 'callback_query': {
             'id': 'test', 'chat_instance': 'test', 'data': data,
             'from': {'id': 42, 'is_bot': False, 'first_name': 'Тест'},
-            'message': {'message_id': 2, 'date': 0, 'chat': {'id': 42, 'type': 'private'},
+            'message': {'message_id': 2, 'date': 1, 'chat': {'id': 42, 'type': 'private'},
                         'from': {'id': 123456, 'is_bot': True, 'first_name': 'Бот'}}}}))
 
     def result(self, stop):
@@ -738,6 +739,41 @@ class SessionStorageTests(unittest.TestCase):
 
 
 class LoginResponseTests(unittest.IsolatedAsyncioTestCase):
+    async def test_login_page_retries_a_transient_navigation_failure(self):
+        flow = LoginFlow(42)
+        flow.page = SimpleNamespace(goto=AsyncMock(side_effect=[
+            BrowserTimeoutError('navigation timeout'), SimpleNamespace(status=200),
+        ]))
+        await flow.open_login_page()
+        self.assertEqual(flow.page.goto.await_count, 2)
+
+    async def test_login_page_does_not_retry_rate_limiting(self):
+        flow = LoginFlow(42)
+        flow.page = SimpleNamespace(goto=AsyncMock(return_value=SimpleNamespace(status=429)))
+        with self.assertRaisesRegex(GetmatchError, 'HTTP 429'):
+            await flow.open_login_page()
+        self.assertEqual(flow.page.goto.await_count, 1)
+
+    async def test_login_form_retries_only_if_the_email_field_stays_hidden(self):
+        for delayed_form in (False, True):
+            with self.subTest(delayed_form=delayed_form):
+                button = SimpleNamespace(click=AsyncMock())
+                email = SimpleNamespace(
+                    is_visible=AsyncMock(return_value=False),
+                    wait_for=AsyncMock(side_effect=BrowserTimeoutError('field hidden') if delayed_form else None),
+                    fill=AsyncMock(),
+                )
+                flow = LoginFlow(42)
+                flow.page = SimpleNamespace(
+                    locator=lambda _: email,
+                    get_by_role=lambda *args, **kwargs: SimpleNamespace(
+                        filter=lambda **kwargs: SimpleNamespace(first=button),
+                    ),
+                )
+                await flow.fill_login_email('test@example.invalid')
+                self.assertEqual(button.click.await_count, 2 if delayed_form else 1)
+                email.fill.assert_awaited_once_with('test@example.invalid', timeout=15000)
+
     def test_otp_status_and_delivery(self):
         self.assertEqual(otp_result(200, {'password': False, 'sent_tg': False}), 'email')
         self.assertEqual(otp_result(200, {'sent_tg': True}), 'telegram')

@@ -1,0 +1,8 @@
+.git
+.idea
+.env*
+.local
+.venv
+__pycache__
+candidate.local.json
+test_*.py

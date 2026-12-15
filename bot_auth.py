@@ -6,10 +6,10 @@ from time import monotonic
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from playwright.async_api import Error as BrowserError, async_playwright
+from playwright.async_api import Error as BrowserError, TimeoutError as BrowserTimeoutError, async_playwright
 
 import bot_store
-from bot_service import account_key
+from bot_service import account_key, browser_profile_options
 from bot_store import browser_dir, candidates, save_link
 from main import HEADERS, SITE, GetmatchError
 from session_store import save_session
@@ -19,7 +19,7 @@ EMAIL = re.compile(r'[A-Za-z0-9.!#$%&\x27*+/=?^_\x60{|}~-]+@[A-Za-z0-9-]+(?:\.[A
 CODE = re.compile(r'[0-9]{4}')
 CODE_INPUT = 'input[autocomplete="one-time-code"]:visible'
 LOGIN_FAILURES = {
-    'browser': 'Не удалось запустить Edge для входа. Закрой лишние процессы бота и повтори.',
+    'browser': 'Не удалось запустить браузер для входа. Проверь, что он установлен и доступен боту.',
     'page': 'Страница Getmatch не загрузилась. Проверь доступ к getmatch.ru и повтори.',
     'form': 'Форма входа Getmatch не открылась. Попробуй повторить вход позже.',
     'request': 'Getmatch не ответил на запрос кода. Подожди минуту и повтори вход.',
@@ -84,6 +84,30 @@ class LoginFlow:
         self.destination = 'email'
         self.expected_account = None
 
+    async def open_login_page(self) -> None:
+        url = SITE + '/vacancies'
+        try:
+            response = await self.page.goto(url, wait_until='commit', timeout=15000)
+        except BrowserError as error:
+            if not isinstance(error, BrowserTimeoutError) and 'net::ERR_CONNECTION_REFUSED' not in str(error):
+                raise
+            response = await self.page.goto(url, wait_until='commit', timeout=15000)
+        if response is not None and response.status >= 400:
+            raise GetmatchError(f'Getmatch вернул HTTP {response.status} при открытии страницы входа.')
+
+    async def fill_login_email(self, email: str) -> None:
+        field = self.page.locator('input[name="login_username"]:visible')
+        if not await field.is_visible():
+            button = self.page.get_by_role('button', name='Войти', exact=True).filter(visible=True).first
+            await button.click(timeout=15000)
+            try:
+                await field.wait_for(timeout=4000)
+            except BrowserTimeoutError:
+                # The login button can render before Getmatch installs its click handler.
+                if not await field.is_visible():
+                    await button.click(timeout=10000)
+        await field.fill(email, timeout=15000)
+
     async def request_code(self, email: str) -> None:
         folder = browser_dir(self.user_id, self.tag)
         folder.parent.mkdir(parents=True, exist_ok=True)
@@ -91,14 +115,13 @@ class LoginFlow:
         try:
             self.playwright = await async_playwright().start()
             self.context = await self.playwright.chromium.launch_persistent_context(
-                folder, channel='msedge', headless=True, timeout=20000,
+                **browser_profile_options(folder), headless=True, timeout=20000,
             )
             self.page = self.context.pages[0] if self.context.pages else await self.context.new_page()
             stage = 'page'
-            await self.page.goto(SITE + '/vacancies', wait_until='domcontentloaded', timeout=30000)
+            await self.open_login_page()
             stage = 'form'
-            await self.page.get_by_role('button', name='Войти', exact=True).filter(visible=True).first.click(timeout=15000)
-            await self.page.locator('input[name="login_username"]:visible').fill(email, timeout=15000)
+            await self.fill_login_email(email)
             stage = 'request'
             async with self.page.expect_response(is_otp_response, timeout=20000) as event:
                 await self.page.get_by_role('button', name='Войти по коду', exact=True).click(timeout=10000)

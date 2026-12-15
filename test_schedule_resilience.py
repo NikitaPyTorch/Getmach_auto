@@ -7,12 +7,14 @@ from threading import Event
 import unittest
 from unittest.mock import patch
 
+from cryptography.fernet import Fernet
+
 import bot_store
 from bot_schedule import (DailyScheduler, advance_schedule, configure_schedule, due_schedules,
                           schedule_settings)
 from bot_service import account_key, checked_profile, run_applications
-from main import LOCAL
-from session_store import load_session, save_session
+from main import LOCAL, GetmatchError
+from session_store import load_session, save_session, session_path
 from test_telegram_bot import PROFILE, FakeSite, Response
 from urllib.parse import urlsplit
 
@@ -95,6 +97,7 @@ class StoredAuthContinuityTests(unittest.TestCase):
         folder = self.enterContext(TemporaryDirectory(dir=LOCAL))
         self.folder = Path(folder)
         self.enterContext(patch.object(bot_store, 'BOT_DIR', self.folder / 'store'))
+        self.enterContext(patch.dict(os.environ, {'GETMATCH_SESSION_KEY': Fernet.generate_key().decode()}))
 
     def test_two_old_stored_sessions_restore_separately_and_mocked_api_accepts(self):
         """Proves client persistence only; fake GETs cannot establish Getmatch's real TTL."""
@@ -106,7 +109,7 @@ class StoredAuthContinuityTests(unittest.TestCase):
                                   'domain': 'example.invalid', 'path': '/', 'expires': -1,
                                   'httpOnly': True, 'secure': True, 'sameSite': 'Lax'}], 'origins': []}
             save_session(bot_store.browser_dir(42, tag), state)
-            path = bot_store.browser_dir(42, tag) / 'session.dpapi'
+            path = session_path(bot_store.browser_dir(42, tag))
             self.assertNotIn(f'fake-session-{index}'.encode(), path.read_bytes())
             old_timestamp = (datetime.now(timezone.utc) - timedelta(hours=26)).timestamp()
             os.utime(path, (old_timestamp, old_timestamp))
@@ -123,6 +126,15 @@ class StoredAuthContinuityTests(unittest.TestCase):
             with patch.object(request, 'get', side_effect=get):
                 self.assertEqual(checked_profile(request, bot_store.settings(42, cid)['account'])['id'], index)
             self.assertEqual(request.posts, [])
+
+    @unittest.skipIf(os.name == 'nt', 'Fernet storage')
+    def test_wrong_key_leaves_snapshot_available_for_the_original_key(self):
+        state = {'cookies': [], 'origins': []}
+        save_session(self.folder, state)
+        with patch.dict(os.environ, {'GETMATCH_SESSION_KEY': Fernet.generate_key().decode()}):
+            with self.assertRaisesRegex(GetmatchError, 'Обновить вход'):
+                load_session(self.folder)
+        self.assertEqual(load_session(self.folder), state)
 
     def test_session_expiry_keeps_both_candidates_and_settings(self):
         first = bot_store.save_link(42, account_key(PROFILE), None, 'Первый')

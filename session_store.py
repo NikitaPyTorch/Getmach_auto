@@ -5,6 +5,8 @@ import os
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
+from cryptography.fernet import Fernet, InvalidToken
+
 from main import GetmatchError
 
 
@@ -42,8 +44,25 @@ def windows_crypt(data: bytes, *, decrypt: bool = False) -> bytes:
         kernel.LocalFree(ctypes.cast(output.data, ctypes.c_void_p))
 
 
+def session_cipher() -> Fernet:
+    try:
+        return Fernet(os.getenv('GETMATCH_SESSION_KEY', '').strip())
+    except ValueError:
+        raise GetmatchError('Укажите действительный ключ Fernet в GETMATCH_SESSION_KEY.') from None
+
+
+def validate_session_config() -> None:
+    if os.name != 'nt':
+        session_cipher()
+
+
+def session_path(folder: Path) -> Path:
+    return folder / ('session.dpapi' if os.name == 'nt' else 'session.fernet')
+
+
 def save_session(folder: Path, state: dict) -> None:
-    data = windows_crypt(json.dumps(state, ensure_ascii=False).encode('utf-8'))
+    raw = json.dumps(state, ensure_ascii=False).encode('utf-8')
+    data = windows_crypt(raw) if os.name == 'nt' else session_cipher().encrypt(raw)
     folder.mkdir(parents=True, exist_ok=True)
     temporary = None
     try:
@@ -52,21 +71,25 @@ def save_session(folder: Path, state: dict) -> None:
             file.write(data)
             file.flush()
             os.fsync(file.fileno())
-        temporary.replace(folder / 'session.dpapi')
+        temporary.replace(session_path(folder))
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
 
 
 def load_session(folder: Path) -> dict | None:
-    path = folder / 'session.dpapi'
+    path = session_path(folder)
     if not path.exists():
+        if os.name != 'nt' and (folder / 'session.dpapi').exists():
+            raise GetmatchError('Эта сессия сохранена в Windows. Выбери кандидата и нажми «Обновить вход».')
         return None
     try:
-        state = json.loads(windows_crypt(path.read_bytes(), decrypt=True))
+        data = path.read_bytes()
+        raw = windows_crypt(data, decrypt=True) if os.name == 'nt' else session_cipher().decrypt(data)
+        state = json.loads(raw)
         if not isinstance(state, dict) or not isinstance(state.get('cookies'), list):
             raise ValueError
         return state
-    except (ValueError, OSError, GetmatchError):
+    except (ValueError, OSError, GetmatchError, InvalidToken):
         raise GetmatchError('Не удалось восстановить сохранённую сессию. '
                             'Кандидат сохранён. Выбери его и нажми «Обновить вход».') from None

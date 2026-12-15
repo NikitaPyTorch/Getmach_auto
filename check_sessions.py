@@ -11,12 +11,13 @@ import json
 from pathlib import Path
 import sqlite3
 
+from dotenv import load_dotenv
 from playwright.sync_api import Error as PlaywrightError, sync_playwright
 
 from bot_service import account_key
 from bot_store import BOT_DIR, browser_dir
-from main import GetmatchError, SiteHTTPError, api_get
-from session_store import load_session
+from main import ROOT, GetmatchError, SiteHTTPError, api_get
+from session_store import load_session, session_path
 
 
 def saved_candidates(candidate_id=None) -> list[dict]:
@@ -76,7 +77,7 @@ def check_all(candidate_id=None) -> list[dict]:
         for candidate in saved_candidates(candidate_id):
             result = {'candidate_id': candidate['id'], 'checked_at': now.isoformat()}
             folder = browser_dir(candidate['user_id'], candidate['profile_tag'])
-            path = folder / 'session.dpapi'
+            path = session_path(folder)
             if not path.exists():
                 results.append({**result, 'status': 'no_snapshot'})
                 continue
@@ -101,6 +102,7 @@ def main():
     parser = argparse.ArgumentParser(description='Проверить сессии Getmatch без отправки откликов и новой авторизации')
     parser.add_argument('--candidate', type=int, help='Номер кандидата; по умолчанию все')
     args = parser.parse_args()
+    load_dotenv(ROOT / '.env')
     try:
         results = check_all(args.candidate)
     except Exception:
